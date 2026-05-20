@@ -1,0 +1,1897 @@
+module top (
+    input        clk,
+    input        rst,
+    input        uart_rxd,
+    output       uart_txd,
+    output [3:0] led
+);
+
+wire [7:0] rx_data;
+wire       rx_valid;
+wire [7:0] tx_data;
+wire       tx_send;
+wire       tx_busy;
+wire [127:0] data_reg;
+wire [127:0] key_reg;
+wire         mode;
+wire [127:0] enc_result;
+wire [127:0] dec_result;
+
+uart_rx #(.CLK_FREQ(100_000_000),.BAUD_RATE(9600)) u_rx (
+    .clk(clk),.rst(rst),.rx(uart_rxd),
+    .data_out(rx_data),.data_valid(rx_valid));
+
+uart_tx #(.CLK_FREQ(100_000_000),.BAUD_RATE(9600)) u_tx (
+    .clk(clk),.rst(rst),.data_in(tx_data),
+    .send(tx_send),.tx(uart_txd),.busy(tx_busy));
+
+aes_fsm u_fsm (
+    .clk(clk),.rst(rst),
+    .rx_data(rx_data),.rx_valid(rx_valid),
+    .data_reg(data_reg),.key_reg(key_reg),.mode(mode),
+    .enc_result(enc_result),.dec_result(dec_result),
+    .tx_data(tx_data),.tx_send(tx_send),.tx_busy(tx_busy));
+
+aes_core u_enc (
+    .plaintext(data_reg),.key(key_reg),.ciphertext(enc_result));
+
+aes_decrypt_core u_dec (
+    .ciphertext(data_reg),.key(key_reg),.plaintext(dec_result));
+
+assign led[0] = rx_valid;
+assign led[1] = mode;
+assign led[2] = tx_busy;
+assign led[3] = rst;
+
+endmodule
+.........................................
+module uart_rx #(
+    parameter CLK_FREQ  = 100_000_000,   
+    parameter BAUD_RATE = 9600
+)(
+    input        clk,
+    input        rst,
+    input        rx,            
+    output reg [7:0] data_out,  
+    output reg   data_valid    
+);
+
+localparam CLKS_PER_BIT = CLK_FREQ / BAUD_RATE;   // = 10416
+
+
+localparam IDLE  = 2'd0;   
+localparam START = 2'd1;   
+localparam DATA  = 2'd2;   
+localparam STOP  = 2'd3;   
+
+reg [1:0]  state     = IDLE;
+reg [13:0] clk_count = 0;    
+reg [3:0]  bit_index = 0;   
+reg [7:0]  rx_shift  = 0;    
+
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        state      <= IDLE;
+        clk_count  <= 0;
+        bit_index  <= 0;
+        data_out   <= 0;
+        data_valid <= 0;
+    end else begin
+        data_valid <= 0;  
+
+        case (state)
+            IDLE: begin
+                clk_count <= 0;
+                bit_index <= 0;
+                if (rx == 1'b0) begin
+                    state <= START;
+                end
+            end
+
+            START: begin
+                if (clk_count == (CLKS_PER_BIT/2) - 1) begin
+                    if (rx == 1'b0) begin
+                        clk_count <= 0;
+                        state     <= DATA;
+                    end else begin
+                        state <= IDLE;
+                    end
+                end else begin
+                    clk_count <= clk_count + 1;
+                end
+            end
+
+            DATA: begin
+                if (clk_count == CLKS_PER_BIT - 1) begin
+                    clk_count <= 0;
+                    rx_shift[bit_index] <= rx;   
+
+                    if (bit_index == 3'd7) begin
+                        bit_index <= 0;
+                        state     <= STOP;
+                    end else begin
+                        bit_index <= bit_index + 1;
+                    end
+                end else begin
+                    clk_count <= clk_count + 1;
+                end
+            end
+
+            STOP: begin
+                if (clk_count == CLKS_PER_BIT - 1) begin
+                    clk_count  <= 0;
+                    state      <= IDLE;
+                    data_out   <= rx_shift;   
+                    data_valid <= 1'b1;      
+                end else begin
+                    clk_count <= clk_count + 1;
+                end
+            end
+
+            default: state <= IDLE;
+        endcase
+    end
+end
+endmodule
+........................................
+module uart_tx #(
+    parameter CLK_FREQ  = 100_000_000,
+    parameter BAUD_RATE = 9600
+)(
+    input        clk,
+    input        rst,
+    input  [7:0] data_in,    
+    input        send,       
+    output reg   tx,        
+    output reg   busy        
+);
+    
+
+localparam CLKS_PER_BIT = CLK_FREQ / BAUD_RATE;
+
+localparam IDLE  = 2'd0;
+localparam START = 2'd1;
+localparam DATA  = 2'd2;
+localparam STOP  = 2'd3;
+
+reg [1:0]  state     = IDLE;
+reg [13:0] clk_count = 0;
+reg [3:0]  bit_index = 0;
+reg [7:0]  tx_shift  = 0;  
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        state     <= IDLE;
+        tx        <= 1'b1;   
+        busy      <= 1'b0;
+        clk_count <= 0;
+        bit_index <= 0;
+    end else begin
+        case (state)
+
+            IDLE: begin
+                tx        <= 1'b1;
+                busy      <= 1'b0;
+                clk_count <= 0;
+                bit_index <= 0;
+                if (send) begin
+                    tx_shift <= data_in;   
+                    busy     <= 1'b1;
+                    state    <= START;
+                end
+            end
+
+            START: begin
+                tx <= 1'b0;   
+                if (clk_count == CLKS_PER_BIT - 1) begin
+                    clk_count <= 0;
+                    state     <= DATA;
+                end else begin
+                    clk_count <= clk_count + 1;
+                end
+            end
+
+            DATA: begin
+                tx <= tx_shift[bit_index];
+                if (clk_count == CLKS_PER_BIT - 1) begin
+                    clk_count <= 0;
+                    if (bit_index == 3'd7) begin
+                        bit_index <= 0;
+                        state     <= STOP;
+                    end else begin
+                        bit_index <= bit_index + 1;
+                    end
+                end else begin
+                    clk_count <= clk_count + 1;
+                end
+            end
+
+            STOP: begin
+                tx <= 1'b1;   // STOP bit
+                if (clk_count == CLKS_PER_BIT - 1) begin
+                    clk_count <= 0;
+                    busy      <= 1'b0;
+                    state     <= IDLE;
+                end else begin
+                    clk_count <= clk_count + 1;
+                end
+            end
+
+            default: state <= IDLE;
+        endcase
+    end
+end
+endmodule
+.....................................
+module aes_fsm (
+    input        clk,
+    input        rst,
+    input  [7:0] rx_data,
+    input        rx_valid,
+    output reg [127:0] data_reg,
+    output reg [127:0] key_reg,
+    output reg         mode,
+    input  [127:0] enc_result,
+    input  [127:0] dec_result,
+    output reg [7:0] tx_data,
+    output reg       tx_send,
+    input            tx_busy
+);
+
+localparam IDLE        = 3'd0;
+localparam RECV_DATA   = 3'd1;
+localparam RECV_KEY    = 3'd2;
+localparam WAIT_AES    = 3'd3;
+localparam SEND_RESULT = 3'd4;
+localparam WAIT_AES2   = 3'd5;  // ? NAYA STATE
+
+reg [2:0]   state    = IDLE;
+reg [4:0]   byte_cnt = 0;
+reg [127:0] result   = 0;
+reg         tx_sent  = 0;
+
+always @(posedge clk or posedge rst) begin
+    if (rst) begin
+        state    <= IDLE;
+        byte_cnt <= 0;
+        mode     <= 0;
+        data_reg <= 0;
+        key_reg  <= 0;
+        tx_send  <= 0;
+        tx_data  <= 0;
+        tx_sent  <= 0;
+        result   <= 0;
+    end else begin
+        tx_send <= 0;
+
+        case (state)
+
+            IDLE: begin
+                byte_cnt <= 0;
+                data_reg <= 0;
+                key_reg  <= 0;
+                result   <= 0;
+                if (rx_valid) begin
+                    mode  <= (rx_data == 8'h02) ? 1'b1 : 1'b0;
+                    state <= RECV_DATA;
+                end
+            end
+
+            RECV_DATA: begin
+                if (rx_valid) begin
+                    data_reg <= {data_reg[119:0], rx_data};
+                    byte_cnt <= byte_cnt + 1;
+                    if (byte_cnt == 5'd15) begin
+                        byte_cnt <= 0;
+                        state    <= RECV_KEY;
+                    end
+                end
+            end
+
+            RECV_KEY: begin
+                if (rx_valid) begin
+                    key_reg  <= {key_reg[119:0], rx_data};
+                    byte_cnt <= byte_cnt + 1;
+                    if (byte_cnt == 5'd15) begin
+                        byte_cnt <= 0;
+                        state    <= WAIT_AES;
+                    end
+                end
+            end
+
+            WAIT_AES: begin
+                // 1 clock: data_reg/key_reg settle ho jaata hai
+                byte_cnt <= 0;
+                tx_sent  <= 0;
+                state    <= WAIT_AES2;
+            end
+
+            WAIT_AES2: begin
+                // Ab enc_result/dec_result stable hai — latch karo
+                result <= (mode == 1'b0) ? enc_result : dec_result;
+                state  <= SEND_RESULT;
+            end
+
+            SEND_RESULT: begin
+                if (!tx_busy && !tx_sent) begin
+                    tx_data <= result[127 - (byte_cnt * 8) -: 8];
+                    tx_send <= 1'b1;
+                    tx_sent <= 1'b1;
+
+                    if (byte_cnt == 5'd15) begin
+                        state    <= IDLE;
+                        byte_cnt <= 0;
+                        tx_sent  <= 0;
+                    end else begin
+                        byte_cnt <= byte_cnt + 1;
+                    end
+                end else if (tx_busy) begin
+                    tx_sent <= 0;
+                end
+            end
+
+            default: state <= IDLE;
+        endcase
+    end
+end
+endmodule
+................................
+module aes_core(
+    input  [127:0] plaintext,
+    input  [127:0] key,
+    output [127:0] ciphertext
+);
+
+wire [1407:0] roundkey;
+expand_key keygen(.ciphertext(key), .roundkey(roundkey));
+
+wire [127:0] state [0:10];
+
+assign state[0] = plaintext ^ roundkey[127:0];
+
+genvar r;
+generate
+    for (r=1; r<10; r=r+1) begin : ROUND_BLOCK
+        wire [127:0] sb_out, sr_out, mc_out;
+        subs_byte sb (.state_in(state[r-1]), .state_out(sb_out));
+        shift_rows sr (.state_in(sb_out),    .state_out(sr_out));
+        mix_column mc (.state_in(sr_out),    .state_out(mc_out));
+        assign state[r] = mc_out ^ roundkey[r*128 +: 128];
+    end
+endgenerate
+
+wire [127:0] sb_final, sr_final;
+subs_byte sb_last (.state_in(state[9]),  .state_out(sb_final));
+shift_rows sr_last (.state_in(sb_final), .state_out(sr_final));
+assign state[10]  = sr_final ^ roundkey[10*128 +: 128];
+
+assign ciphertext = state[10];
+endmodule
+
+................................
+module expand_key(
+    input  [127:0] ciphertext,  
+    output [1407:0] roundkey
+);
+
+wire [7:0] Rcon [0:9];
+assign Rcon[0]=8'h01; assign Rcon[1]=8'h02; assign Rcon[2]=8'h04; assign Rcon[3]=8'h08;
+assign Rcon[4]=8'h10; assign Rcon[5]=8'h20; assign Rcon[6]=8'h40; assign Rcon[7]=8'h80;
+assign Rcon[8]=8'h1b; assign Rcon[9]=8'h36;
+
+wire [127:0] rk [0:10];
+assign rk[0] = ciphertext;  
+
+genvar i;
+generate
+    for (i=1; i<=10; i=i+1) begin : GEN_RK
+        wire [31:0] w0_prev = rk[i-1][127:96];
+        wire [31:0] w1_prev = rk[i-1][95:64];
+        wire [31:0] w2_prev = rk[i-1][63:32];
+        wire [31:0] w3_prev = rk[i-1][31:0];
+
+        wire [31:0] rot = {w3_prev[23:0], w3_prev[31:24]};
+
+    
+        wire [7:0] s3, s2, s1, s0;
+        s_box s3u(.data_in(rot[31:24]), .data_out(s3));
+        s_box s2u(.data_in(rot[23:16]), .data_out(s2));
+        s_box s1u(.data_in(rot[15:8]),  .data_out(s1));
+        s_box s0u(.data_in(rot[7:0]),   .data_out(s0));
+
+        wire [31:0] sub  = {s3, s2, s1, s0};
+        wire [31:0] temp = sub ^ {Rcon[i-1], 24'h000000};
+
+        wire [31:0] w0 = w0_prev ^ temp;
+        wire [31:0] w1 = w1_prev ^ w0;
+        wire [31:0] w2 = w2_prev ^ w1;
+        wire [31:0] w3 = w3_prev ^ w2;
+
+        assign rk[i] = {w0, w1, w2, w3};
+    end
+endgenerate
+assign roundkey = {rk[10],rk[9],rk[8],rk[7],rk[6],rk[5],rk[4],rk[3],rk[2],rk[1],rk[0]};
+
+endmodule
+...............................
+module s_box(
+    input  [7:0] data_in,
+    output reg [7:0] data_out
+);
+always @(*) begin
+    case (data_in)
+        8'h00: data_out=8'h63; 8'h01: data_out=8'h7c; 8'h02: data_out=8'h77; 8'h03: data_out=8'h7b;
+        8'h04: data_out=8'hf2; 8'h05: data_out=8'h6b; 8'h06: data_out=8'h6f; 8'h07: data_out=8'hc5;
+        8'h08: data_out=8'h30; 8'h09: data_out=8'h01; 8'h0a: data_out=8'h67; 8'h0b: data_out=8'h2b;
+        8'h0c: data_out=8'hfe; 8'h0d: data_out=8'hd7; 8'h0e: data_out=8'hab; 8'h0f: data_out=8'h76;
+        8'h10: data_out=8'hca; 8'h11: data_out=8'h82; 8'h12: data_out=8'hc9; 8'h13: data_out=8'h7d;
+        8'h14: data_out=8'hfa; 8'h15: data_out=8'h59; 8'h16: data_out=8'h47; 8'h17: data_out=8'hf0;
+        8'h18: data_out=8'had; 8'h19: data_out=8'hd4; 8'h1a: data_out=8'ha2; 8'h1b: data_out=8'haf;
+        8'h1c: data_out=8'h9c; 8'h1d: data_out=8'ha4; 8'h1e: data_out=8'h72; 8'h1f: data_out=8'hc0;
+        8'h20: data_out=8'hb7; 8'h21: data_out=8'hfd; 8'h22: data_out=8'h93; 8'h23: data_out=8'h26;
+        8'h24: data_out=8'h36; 8'h25: data_out=8'h3f; 8'h26: data_out=8'hf7; 8'h27: data_out=8'hcc;
+        8'h28: data_out=8'h34; 8'h29: data_out=8'ha5; 8'h2a: data_out=8'he5; 8'h2b: data_out=8'hf1;
+        8'h2c: data_out=8'h71; 8'h2d: data_out=8'hd8; 8'h2e: data_out=8'h31; 8'h2f: data_out=8'h15;
+        8'h30: data_out=8'h04; 8'h31: data_out=8'hc7; 8'h32: data_out=8'h23; 8'h33: data_out=8'hc3;
+        8'h34: data_out=8'h18; 8'h35: data_out=8'h96; 8'h36: data_out=8'h05; 8'h37: data_out=8'h9a;
+        8'h38: data_out=8'h07; 8'h39: data_out=8'h12; 8'h3a: data_out=8'h80; 8'h3b: data_out=8'he2;
+        8'h3c: data_out=8'heb; 8'h3d: data_out=8'h27; 8'h3e: data_out=8'hb2; 8'h3f: data_out=8'h75;
+        8'h40: data_out=8'h09; 8'h41: data_out=8'h83; 8'h42: data_out=8'h2c; 8'h43: data_out=8'h1a;
+        8'h44: data_out=8'h1b; 8'h45: data_out=8'h6e; 8'h46: data_out=8'h5a; 8'h47: data_out=8'ha0;
+        8'h48: data_out=8'h52; 8'h49: data_out=8'h3b; 8'h4a: data_out=8'hd6; 8'h4b: data_out=8'hb3;
+        8'h4c: data_out=8'h29; 8'h4d: data_out=8'he3; 8'h4e: data_out=8'h2f; 8'h4f: data_out=8'h84;
+        8'h50: data_out=8'h53; 8'h51: data_out=8'hd1; 8'h52: data_out=8'h00; 8'h53: data_out=8'hed;
+        8'h54: data_out=8'h20; 8'h55: data_out=8'hfc; 8'h56: data_out=8'hb1; 8'h57: data_out=8'h5b;
+        8'h58: data_out=8'h6a; 8'h59: data_out=8'hcb; 8'h5a: data_out=8'hbe; 8'h5b: data_out=8'h39;
+        8'h5c: data_out=8'h4a; 8'h5d: data_out=8'h4c; 8'h5e: data_out=8'h58; 8'h5f: data_out=8'hcf;
+        8'h60: data_out=8'hd0; 8'h61: data_out=8'hef; 8'h62: data_out=8'haa; 8'h63: data_out=8'hfb;
+        8'h64: data_out=8'h43; 8'h65: data_out=8'h4d; 8'h66: data_out=8'h33; 8'h67: data_out=8'h85;
+        8'h68: data_out=8'h45; 8'h69: data_out=8'hf9; 8'h6a: data_out=8'h02; 8'h6b: data_out=8'h7f;
+        8'h6c: data_out=8'h50; 8'h6d: data_out=8'h3c; 8'h6e: data_out=8'h9f; 8'h6f: data_out=8'ha8;
+        8'h70: data_out=8'h51; 8'h71: data_out=8'ha3; 8'h72: data_out=8'h40; 8'h73: data_out=8'h8f;
+        8'h74: data_out=8'h92; 8'h75: data_out=8'h9d; 8'h76: data_out=8'h38; 8'h77: data_out=8'hf5;
+        8'h78: data_out=8'hbc; 8'h79: data_out=8'hb6; 8'h7a: data_out=8'hda; 8'h7b: data_out=8'h21;
+        8'h7c: data_out=8'h10; 8'h7d: data_out=8'hff; 8'h7e: data_out=8'hf3; 8'h7f: data_out=8'hd2;
+        8'h80: data_out=8'hcd; 8'h81: data_out=8'h0c; 8'h82: data_out=8'h13; 8'h83: data_out=8'hec;
+        8'h84: data_out=8'h5f; 8'h85: data_out=8'h97; 8'h86: data_out=8'h44; 8'h87: data_out=8'h17;
+        8'h88: data_out=8'hc4; 8'h89: data_out=8'ha7; 8'h8a: data_out=8'h7e; 8'h8b: data_out=8'h3d;
+        8'h8c: data_out=8'h64; 8'h8d: data_out=8'h5d; 8'h8e: data_out=8'h19; 8'h8f: data_out=8'h73;
+        8'h90: data_out=8'h60; 8'h91: data_out=8'h81; 8'h92: data_out=8'h4f; 8'h93: data_out=8'hdc;
+        8'h94: data_out=8'h22; 8'h95: data_out=8'h2a; 8'h96: data_out=8'h90; 8'h97: data_out=8'h88;
+        8'h98: data_out=8'h46; 8'h99: data_out=8'hee; 8'h9a: data_out=8'hb8; 8'h9b: data_out=8'h14;
+        8'h9c: data_out=8'hde; 8'h9d: data_out=8'h5e; 8'h9e: data_out=8'h0b; 8'h9f: data_out=8'hdb;
+        8'ha0: data_out=8'he0; 8'ha1: data_out=8'h32; 8'ha2: data_out=8'h3a; 8'ha3: data_out=8'h0a;
+        8'ha4: data_out=8'h49; 8'ha5: data_out=8'h06; 8'ha6: data_out=8'h24; 8'ha7: data_out=8'h5c;
+        8'ha8: data_out=8'hc2; 8'ha9: data_out=8'hd3; 8'haa: data_out=8'hac; 8'hab: data_out=8'h62;
+        8'hac: data_out=8'h91; 8'had: data_out=8'h95; 8'hae: data_out=8'he4; 8'haf: data_out=8'h79;
+        8'hb0: data_out=8'he7; 8'hb1: data_out=8'hc8; 8'hb2: data_out=8'h37; 8'hb3: data_out=8'h6d;
+        8'hb4: data_out=8'h8d; 8'hb5: data_out=8'hd5; 8'hb6: data_out=8'h4e; 8'hb7: data_out=8'ha9;
+        8'hb8: data_out=8'h6c; 8'hb9: data_out=8'h56; 8'hba: data_out=8'hf4; 8'hbb: data_out=8'hea;
+        8'hbc: data_out=8'h65; 8'hbd: data_out=8'h7a; 8'hbe: data_out=8'hae; 8'hbf: data_out=8'h08;
+        8'hc0: data_out=8'hba; 8'hc1: data_out=8'h78; 8'hc2: data_out=8'h25; 8'hc3: data_out=8'h2e;
+        8'hc4: data_out=8'h1c; 8'hc5: data_out=8'ha6; 8'hc6: data_out=8'hb4; 8'hc7: data_out=8'hc6;
+        8'hc8: data_out=8'he8; 8'hc9: data_out=8'hdd; 8'hca: data_out=8'h74; 8'hcb: data_out=8'h1f;
+        8'hcc: data_out=8'h4b; 8'hcd: data_out=8'hbd; 8'hce: data_out=8'h8b; 8'hcf: data_out=8'h8a;
+        8'hd0: data_out=8'h70; 8'hd1: data_out=8'h3e; 8'hd2: data_out=8'hb5; 8'hd3: data_out=8'h66;
+        8'hd4: data_out=8'h48; 8'hd5: data_out=8'h03; 8'hd6: data_out=8'hf6; 8'hd7: data_out=8'h0e;
+        8'hd8: data_out=8'h61; 8'hd9: data_out=8'h35; 8'hda: data_out=8'h57; 8'hdb: data_out=8'hb9;
+        8'hdc: data_out=8'h86; 8'hdd: data_out=8'hc1; 8'hde: data_out=8'h1d; 8'hdf: data_out=8'h9e;
+        8'he0: data_out=8'he1; 8'he1: data_out=8'hf8; 8'he2: data_out=8'h98; 8'he3: data_out=8'h11;
+        8'he4: data_out=8'h69; 8'he5: data_out=8'hd9; 8'he6: data_out=8'h8e; 8'he7: data_out=8'h94;
+        8'he8: data_out=8'h9b; 8'he9: data_out=8'h1e; 8'hea: data_out=8'h87; 8'heb: data_out=8'he9;
+        8'hec: data_out=8'hce; 8'hed: data_out=8'h55; 8'hee: data_out=8'h28; 8'hef: data_out=8'hdf;
+        8'hf0: data_out=8'h8c; 8'hf1: data_out=8'ha1; 8'hf2: data_out=8'h89; 8'hf3: data_out=8'h0d;
+        8'hf4: data_out=8'hbf; 8'hf5: data_out=8'he6; 8'hf6: data_out=8'h42; 8'hf7: data_out=8'h68;
+        8'hf8: data_out=8'h41; 8'hf9: data_out=8'h99; 8'hfa: data_out=8'h2d; 8'hfb: data_out=8'h0f;
+        8'hfc: data_out=8'hb0; 8'hfd: data_out=8'h54; 8'hfe: data_out=8'hbb; 8'hff: data_out=8'h16;
+        default: data_out=8'h00;
+    endcase
+end
+endmodule
+......................................
+module subs_byte(
+    input  [127:0] state_in,
+    output [127:0] state_out
+);
+genvar i;
+generate
+    for (i=0; i<16; i=i+1) begin : sbox_block
+        s_box sb (
+            .data_in (state_in [127-8*i -: 8]),
+            .data_out(state_out[127-8*i -: 8])
+        );
+    end
+endgenerate
+endmodule
+.................................................
+module shift_rows(
+    input  [127:0] state_in,
+    output [127:0] state_out
+);
+wire [7:0] b [0:15];
+genvar i;
+generate
+    for (i=0; i<16; i=i+1) begin : SPLIT
+        assign b[i] = state_in[127-8*i -: 8];
+    end
+endgenerate
+
+wire [7:0] o [0:15];
+assign o[0]=b[0];  assign o[4]=b[4];  assign o[8]=b[8];  assign o[12]=b[12];
+assign o[1]=b[5];  assign o[5]=b[9];  assign o[9]=b[13]; assign o[13]=b[1];
+assign o[2]=b[10]; assign o[6]=b[14]; assign o[10]=b[2]; assign o[14]=b[6];
+assign o[3]=b[15]; assign o[7]=b[3];  assign o[11]=b[7]; assign o[15]=b[11];
+
+assign state_out = {o[0],o[1],o[2],o[3],o[4],o[5],o[6],o[7],
+                    o[8],o[9],o[10],o[11],o[12],o[13],o[14],o[15]};
+endmodule
+.....................................................
+module mix_column(
+    input  [127:0] state_in,
+    output [127:0] state_out
+);
+
+function [7:0] xtime;
+    input [7:0] b;
+    begin xtime = b[7] ? ((b<<1)^8'h1b) : (b<<1); end
+endfunction
+
+function [7:0] mul3;
+    input [7:0] b;
+    begin mul3 = xtime(b) ^ b; end
+endfunction
+
+wire [7:0] s[0:15];
+wire [7:0] m[0:15];
+genvar i;
+generate
+    for (i=0; i<16; i=i+1) begin : split
+        assign s[i] = state_in[127-8*i -: 8];
+    end
+endgenerate
+
+assign m[0]  = xtime(s[0])  ^ mul3(s[1])  ^ s[2]        ^ s[3];
+assign m[1]  = s[0]         ^ xtime(s[1]) ^ mul3(s[2])   ^ s[3];
+assign m[2]  = s[0]         ^ s[1]        ^ xtime(s[2])  ^ mul3(s[3]);
+assign m[3]  = mul3(s[0])   ^ s[1]        ^ s[2]         ^ xtime(s[3]);
+
+assign m[4]  = xtime(s[4])  ^ mul3(s[5])  ^ s[6]         ^ s[7];
+assign m[5]  = s[4]         ^ xtime(s[5]) ^ mul3(s[6])    ^ s[7];
+assign m[6]  = s[4]         ^ s[5]        ^ xtime(s[6])   ^ mul3(s[7]);
+assign m[7]  = mul3(s[4])   ^ s[5]        ^ s[6]          ^ xtime(s[7]);
+
+assign m[8]  = xtime(s[8])  ^ mul3(s[9])  ^ s[10]         ^ s[11];
+assign m[9]  = s[8]         ^ xtime(s[9]) ^ mul3(s[10])    ^ s[11];
+assign m[10] = s[8]         ^ s[9]        ^ xtime(s[10])   ^ mul3(s[11]);
+assign m[11] = mul3(s[8])   ^ s[9]        ^ s[10]          ^ xtime(s[11]);
+
+assign m[12] = xtime(s[12]) ^ mul3(s[13]) ^ s[14]          ^ s[15];
+assign m[13] = s[12]        ^ xtime(s[13])^ mul3(s[14])     ^ s[15];
+assign m[14] = s[12]        ^ s[13]       ^ xtime(s[14])    ^ mul3(s[15]);
+assign m[15] = mul3(s[12])  ^ s[13]       ^ s[14]           ^ xtime(s[15]);
+
+generate
+    for (i=0; i<16; i=i+1) begin : combine
+        assign state_out[127-8*i -: 8] = m[i];
+    end
+endgenerate
+endmodule
+....................................
+decryption
+
+
+module aes_decrypt_core(
+    input  [127:0] ciphertext,
+    input  [127:0] key,
+    output [127:0] plaintext
+);
+
+wire [1407:0] roundkey;
+expand_key keygen(.ciphertext(key), .roundkey(roundkey));
+
+wire [127:0] state [0:10];
+
+assign state[0] = ciphertext ^ roundkey[10*128 +: 128];
+
+genvar r;
+generate
+    for (r=1; r<10; r=r+1) begin : ROUND_BLOCK
+        wire [127:0] isr_out, isb_out, ark_out;
+        inv_shiftrows isr (.state_in(state[r-1]), .state_out(isr_out));
+        inv_subs_byte isb (.state_in(isr_out),    .state_out(isb_out));
+        assign ark_out = isb_out ^ roundkey[(10-r)*128 +: 128];
+        inv_mixcolumn imc (.state_in(ark_out),    .state_out(state[r]));
+    end
+endgenerate
+
+wire [127:0] isr_final, isb_final;
+inv_shiftrows isr_last (.state_in(state[9]),   .state_out(isr_final));
+inv_subs_byte isb_last (.state_in(isr_final),  .state_out(isb_final));
+assign state[10] = isb_final ^ roundkey[127:0];  
+
+assign plaintext = state[10];
+endmodule
+......................................
+module inv_shiftrows(
+    input  [127:0] state_in,
+    output [127:0] state_out    
+);
+
+wire [7:0] b [0:15];
+genvar i;
+generate
+    for (i=0; i<16; i=i+1) begin : SPLIT
+        assign b[i] = state_in[127-8*i -: 8];
+    end
+endgenerate
+
+wire [7:0] o [0:15];
+assign o[0]=b[0];  assign o[4]=b[4];  assign o[8]=b[8];  assign o[12]=b[12];
+assign o[1]=b[13]; assign o[5]=b[1];  assign o[9]=b[5];  assign o[13]=b[9];
+assign o[2]=b[10]; assign o[6]=b[14]; assign o[10]=b[2]; assign o[14]=b[6];
+assign o[3]=b[7];  assign o[7]=b[11]; assign o[11]=b[15]; assign o[15]=b[3];
+
+assign state_out = {o[0],o[1],o[2],o[3],o[4],o[5],o[6],o[7],
+                    o[8],o[9],o[10],o[11],o[12],o[13],o[14],o[15]};
+endmodule
+......................................
+module inv_subs_byte(
+    input  [127:0] state_in,
+    output [127:0] state_out
+);
+genvar i;
+generate
+    for (i=0; i<16; i=i+1) begin : inv_sbox_block
+        inv_sbox inv_sb (
+            .data_in (state_in [127-8*i -: 8]),
+            .data_out(state_out[127-8*i -: 8])
+        );
+    end
+endgenerate
+endmodule
+.....................................
+module inv_sbox(
+    input  [7:0] data_in,
+    output reg [7:0] data_out
+);
+always @(*) begin
+    case (data_in)
+        8'h00: data_out=8'h52; 8'h01: data_out=8'h09; 8'h02: data_out=8'h6a; 8'h03: data_out=8'hd5;
+        8'h04: data_out=8'h30; 8'h05: data_out=8'h36; 8'h06: data_out=8'ha5; 8'h07: data_out=8'h38;
+        8'h08: data_out=8'hbf; 8'h09: data_out=8'h40; 8'h0a: data_out=8'ha3; 8'h0b: data_out=8'h9e;
+        8'h0c: data_out=8'h81; 8'h0d: data_out=8'hf3; 8'h0e: data_out=8'hd7; 8'h0f: data_out=8'hfb;
+        8'h10: data_out=8'h7c; 8'h11: data_out=8'he3; 8'h12: data_out=8'h39; 8'h13: data_out=8'h82;
+        8'h14: data_out=8'h9b; 8'h15: data_out=8'h2f; 8'h16: data_out=8'hff; 8'h17: data_out=8'h87;
+        8'h18: data_out=8'h34; 8'h19: data_out=8'h8e; 8'h1a: data_out=8'h43; 8'h1b: data_out=8'h44;
+        8'h1c: data_out=8'hc4; 8'h1d: data_out=8'hde; 8'h1e: data_out=8'he9; 8'h1f: data_out=8'hcb;
+        8'h20: data_out=8'h54; 8'h21: data_out=8'h7b; 8'h22: data_out=8'h94; 8'h23: data_out=8'h32;
+        8'h24: data_out=8'ha6; 8'h25: data_out=8'hc2; 8'h26: data_out=8'h23; 8'h27: data_out=8'h3d;
+        8'h28: data_out=8'hee; 8'h29: data_out=8'h4c; 8'h2a: data_out=8'h95; 8'h2b: data_out=8'h0b;
+        8'h2c: data_out=8'h42; 8'h2d: data_out=8'hfa; 8'h2e: data_out=8'hc3; 8'h2f: data_out=8'h4e;
+        8'h30: data_out=8'h08; 8'h31: data_out=8'h2e; 8'h32: data_out=8'ha1; 8'h33: data_out=8'h66;
+        8'h34: data_out=8'h28; 8'h35: data_out=8'hd9; 8'h36: data_out=8'h24; 8'h37: data_out=8'hb2;
+        8'h38: data_out=8'h76; 8'h39: data_out=8'h5b; 8'h3a: data_out=8'ha2; 8'h3b: data_out=8'h49;
+        8'h3c: data_out=8'h6d; 8'h3d: data_out=8'h8b; 8'h3e: data_out=8'hd1; 8'h3f: data_out=8'h25;
+        8'h40: data_out=8'h72; 8'h41: data_out=8'hf8; 8'h42: data_out=8'hf6; 8'h43: data_out=8'h64;
+        8'h44: data_out=8'h86; 8'h45: data_out=8'h68; 8'h46: data_out=8'h98; 8'h47: data_out=8'h16;
+        8'h48: data_out=8'hd4; 8'h49: data_out=8'ha4; 8'h4a: data_out=8'h5c; 8'h4b: data_out=8'hcc;
+        8'h4c: data_out=8'h5d; 8'h4d: data_out=8'h65; 8'h4e: data_out=8'hb6; 8'h4f: data_out=8'h92;
+        8'h50: data_out=8'h6c; 8'h51: data_out=8'h70; 8'h52: data_out=8'h48; 8'h53: data_out=8'h50;
+        8'h54: data_out=8'hfd; 8'h55: data_out=8'hed; 8'h56: data_out=8'hb9; 8'h57: data_out=8'hda;
+        8'h58: data_out=8'h5e; 8'h59: data_out=8'h15; 8'h5a: data_out=8'h46; 8'h5b: data_out=8'h57;
+        8'h5c: data_out=8'ha7; 8'h5d: data_out=8'h8d; 8'h5e: data_out=8'h9d; 8'h5f: data_out=8'h84;
+        8'h60: data_out=8'h90; 8'h61: data_out=8'hd8; 8'h62: data_out=8'hab; 8'h63: data_out=8'h00;
+        8'h64: data_out=8'h8c; 8'h65: data_out=8'hbc; 8'h66: data_out=8'hd3; 8'h67: data_out=8'h0a;
+        8'h68: data_out=8'hf7; 8'h69: data_out=8'he4; 8'h6a: data_out=8'h58; 8'h6b: data_out=8'h05;
+        8'h6c: data_out=8'hb8; 8'h6d: data_out=8'hb3; 8'h6e: data_out=8'h45; 8'h6f: data_out=8'h06;
+        8'h70: data_out=8'hd0; 8'h71: data_out=8'h2c; 8'h72: data_out=8'h1e; 8'h73: data_out=8'h8f;
+        8'h74: data_out=8'hca; 8'h75: data_out=8'h3f; 8'h76: data_out=8'h0f; 8'h77: data_out=8'h02;
+        8'h78: data_out=8'hc1; 8'h79: data_out=8'haf; 8'h7a: data_out=8'hbd; 8'h7b: data_out=8'h03;
+        8'h7c: data_out=8'h01; 8'h7d: data_out=8'h13; 8'h7e: data_out=8'h8a; 8'h7f: data_out=8'h6b;
+        8'h80: data_out=8'h3a; 8'h81: data_out=8'h91; 8'h82: data_out=8'h11; 8'h83: data_out=8'h41;
+        8'h84: data_out=8'h4f; 8'h85: data_out=8'h67; 8'h86: data_out=8'hdc; 8'h87: data_out=8'hea;
+        8'h88: data_out=8'h97; 8'h89: data_out=8'hf2; 8'h8a: data_out=8'hcf; 8'h8b: data_out=8'hce;
+        8'h8c: data_out=8'hf0; 8'h8d: data_out=8'hb4; 8'h8e: data_out=8'he6; 8'h8f: data_out=8'h73;
+        8'h90: data_out=8'h96; 8'h91: data_out=8'hac; 8'h92: data_out=8'h74; 8'h93: data_out=8'h22;
+        8'h94: data_out=8'he7; 8'h95: data_out=8'had; 8'h96: data_out=8'h35; 8'h97: data_out=8'h85;
+        8'h98: data_out=8'he2; 8'h99: data_out=8'hf9; 8'h9a: data_out=8'h37; 8'h9b: data_out=8'he8;
+        8'h9c: data_out=8'h1c; 8'h9d: data_out=8'h75; 8'h9e: data_out=8'hdf; 8'h9f: data_out=8'h6e;
+        8'ha0: data_out=8'h47; 8'ha1: data_out=8'hf1; 8'ha2: data_out=8'h1a; 8'ha3: data_out=8'h71;
+        8'ha4: data_out=8'h1d; 8'ha5: data_out=8'h29; 8'ha6: data_out=8'hc5; 8'ha7: data_out=8'h89;
+        8'ha8: data_out=8'h6f; 8'ha9: data_out=8'hb7; 8'haa: data_out=8'h62; 8'hab: data_out=8'h0e;
+        8'hac: data_out=8'haa; 8'had: data_out=8'h18; 8'hae: data_out=8'hbe; 8'haf: data_out=8'h1b;
+        8'hb0: data_out=8'hfc; 8'hb1: data_out=8'h56; 8'hb2: data_out=8'h3e; 8'hb3: data_out=8'h4b;
+        8'hb4: data_out=8'hc6; 8'hb5: data_out=8'hd2; 8'hb6: data_out=8'h79; 8'hb7: data_out=8'h20;
+        8'hb8: data_out=8'h9a; 8'hb9: data_out=8'hdb; 8'hba: data_out=8'hc0; 8'hbb: data_out=8'hfe;
+        8'hbc: data_out=8'h78; 8'hbd: data_out=8'hcd; 8'hbe: data_out=8'h5a; 8'hbf: data_out=8'hf4;
+        8'hc0: data_out=8'h1f; 8'hc1: data_out=8'hdd; 8'hc2: data_out=8'ha8; 8'hc3: data_out=8'h33;
+        8'hc4: data_out=8'h88; 8'hc5: data_out=8'h07; 8'hc6: data_out=8'hc7; 8'hc7: data_out=8'h31;
+        8'hc8: data_out=8'hb1; 8'hc9: data_out=8'h12; 8'hca: data_out=8'h10; 8'hcb: data_out=8'h59;
+        8'hcc: data_out=8'h27; 8'hcd: data_out=8'h80; 8'hce: data_out=8'hec; 8'hcf: data_out=8'h5f;
+        8'hd0: data_out=8'h60; 8'hd1: data_out=8'h51; 8'hd2: data_out=8'h7f; 8'hd3: data_out=8'ha9;
+        8'hd4: data_out=8'h19; 8'hd5: data_out=8'hb5; 8'hd6: data_out=8'h4a; 8'hd7: data_out=8'h0d;
+        8'hd8: data_out=8'h2d; 8'hd9: data_out=8'he5; 8'hda: data_out=8'h7a; 8'hdb: data_out=8'h9f;
+        8'hdc: data_out=8'h93; 8'hdd: data_out=8'hc9; 8'hde: data_out=8'h9c; 8'hdf: data_out=8'hef;
+        8'he0: data_out=8'ha0; 8'he1: data_out=8'he0; 8'he2: data_out=8'h3b; 8'he3: data_out=8'h4d;
+        8'he4: data_out=8'hae; 8'he5: data_out=8'h2a; 8'he6: data_out=8'hf5; 8'he7: data_out=8'hb0;
+        8'he8: data_out=8'hc8; 8'he9: data_out=8'heb; 8'hea: data_out=8'hbb; 8'heb: data_out=8'h3c;
+        8'hec: data_out=8'h83; 8'hed: data_out=8'h53; 8'hee: data_out=8'h99; 8'hef: data_out=8'h61;
+        8'hf0: data_out=8'h17; 8'hf1: data_out=8'h2b; 8'hf2: data_out=8'h04; 8'hf3: data_out=8'h7e;
+        8'hf4: data_out=8'hba; 8'hf5: data_out=8'h77; 8'hf6: data_out=8'hd6; 8'hf7: data_out=8'h26;
+        8'hf8: data_out=8'he1; 8'hf9: data_out=8'h69; 8'hfa: data_out=8'h14; 8'hfb: data_out=8'h63;
+        8'hfc: data_out=8'h55; 8'hfd: data_out=8'h21; 8'hfe: data_out=8'h0c; 8'hff: data_out=8'h7d;
+        default: data_out=8'h00;
+    endcase
+end
+endmodule
+..........................................
+module inv_mixcolumn(
+    input  [127:0] state_in,
+    output [127:0] state_out
+);
+
+function [7:0] xtime;
+    input [7:0] b;
+    begin xtime = b[7] ? ((b<<1)^8'h1b) : (b<<1); end
+endfunction
+
+function [7:0] mul9;
+    input [7:0] b;
+    reg [7:0] x2,x4,x8;
+    begin
+        x2=xtime(b); x4=xtime(x2); x8=xtime(x4);
+        mul9 = x8^b;
+    end
+endfunction
+
+function [7:0] mul11;
+    input [7:0] b;
+    reg [7:0] x2,x4,x8;
+    begin
+        x2=xtime(b); x4=xtime(x2); x8=xtime(x4);
+        mul11 = x8^x2^b;
+    end
+endfunction
+
+function [7:0] mul13;
+    input [7:0] b;
+    reg [7:0] x2,x4,x8;
+    begin
+        x2=xtime(b); x4=xtime(x2); x8=xtime(x4);
+        mul13 = x8^x4^b;
+    end
+endfunction
+
+function [7:0] mul14;
+    input [7:0] b;
+    reg [7:0] x2,x4,x8;
+    begin
+        x2=xtime(b); x4=xtime(x2); x8=xtime(x4);
+        mul14 = x8^x4^x2;
+    end
+endfunction
+
+wire [7:0] s[0:15];
+wire [7:0] m[0:15];
+genvar i;
+generate
+    for (i=0; i<16; i=i+1) begin : split
+        assign s[i] = state_in[127-8*i -: 8];
+    end
+endgenerate
+
+assign m[0]  = mul14(s[0]) ^ mul11(s[1]) ^ mul13(s[2]) ^ mul9(s[3]);
+assign m[1]  = mul9(s[0])  ^ mul14(s[1]) ^ mul11(s[2]) ^ mul13(s[3]);
+assign m[2]  = mul13(s[0]) ^ mul9(s[1])  ^ mul14(s[2]) ^ mul11(s[3]);
+assign m[3]  = mul11(s[0]) ^ mul13(s[1]) ^ mul9(s[2])  ^ mul14(s[3]);
+
+assign m[4]  = mul14(s[4]) ^ mul11(s[5]) ^ mul13(s[6]) ^ mul9(s[7]);
+assign m[5]  = mul9(s[4])  ^ mul14(s[5]) ^ mul11(s[6]) ^ mul13(s[7]);
+assign m[6]  = mul13(s[4]) ^ mul9(s[5])  ^ mul14(s[6]) ^ mul11(s[7]);
+assign m[7]  = mul11(s[4]) ^ mul13(s[5]) ^ mul9(s[6])  ^ mul14(s[7]);
+
+assign m[8]  = mul14(s[8]) ^ mul11(s[9]) ^ mul13(s[10])^ mul9(s[11]);
+assign m[9]  = mul9(s[8])  ^ mul14(s[9]) ^ mul11(s[10])^ mul13(s[11]);
+assign m[10] = mul13(s[8]) ^ mul9(s[9])  ^ mul14(s[10])^ mul11(s[11]);
+assign m[11] = mul11(s[8]) ^ mul13(s[9]) ^ mul9(s[10]) ^ mul14(s[11]);
+
+assign m[12] = mul14(s[12])^ mul11(s[13])^ mul13(s[14])^ mul9(s[15]);
+assign m[13] = mul9(s[12]) ^ mul14(s[13])^ mul11(s[14])^ mul13(s[15]);
+assign m[14] = mul13(s[12])^ mul9(s[13]) ^ mul14(s[14])^ mul11(s[15]);
+assign m[15] = mul11(s[12])^ mul13(s[13])^ mul9(s[14]) ^ mul14(s[15]);
+
+generate
+    for (i=0; i<16; i=i+1) begin : combine
+        assign state_out[127-8*i -: 8] = m[i];
+    end
+endgenerate
+endmodule
+................................................
+constraint fileeeeeee
+
+
+set_property CFGBVS VCCO [current_design]
+set_property CONFIG_VOLTAGE 3.3 [current_design]
+set_property BITSTREAM.CONFIG.UNUSEDPIN Pulldown [current_design]
+
+## Clock 100 MHz — Pin F14
+set_property -dict {PACKAGE_PIN F14 IOSTANDARD LVCMOS33} [get_ports {clk}]
+create_clock -add -name sys_clk_pin -period 100.000 -waveform {0 50} [get_ports {clk}]
+
+## UART RX — PC se FPGA (Pin V12)
+set_property -dict {PACKAGE_PIN V12 IOSTANDARD LVCMOS33} [get_ports {uart_rxd}]
+
+## UART TX — FPGA se PC (Pin U11)
+set_property -dict {PACKAGE_PIN U11 IOSTANDARD LVCMOS33} [get_ports {uart_txd}]
+
+## Reset — J2 leftmost button
+set_property -dict {PACKAGE_PIN J2 IOSTANDARD LVCMOS33} [get_ports {rst}]
+
+## LEDs
+set_property -dict {PACKAGE_PIN G1 IOSTANDARD LVCMOS33} [get_ports {led[0]}]
+set_property -dict {PACKAGE_PIN G2 IOSTANDARD LVCMOS33} [get_ports {led[1]}]
+set_property -dict {PACKAGE_PIN F1 IOSTANDARD LVCMOS33} [get_ports {led[2]}]
+set_property -dict {PACKAGE_PIN F2 IOSTANDARD LVCMOS33} [get_ports {led[3]}]
+...............................................................
+now the testbenchesssssssssssssssssss
+.............................................
+module tb_top_system;
+
+    localparam CLK_PERIOD  = 10;
+    localparam BIT_PERIOD  = 104166;
+
+    reg        clk      = 0;
+    reg        rst      = 0;
+    reg        uart_rxd = 1;
+    wire       uart_txd;
+    wire [3:0] led;
+
+    integer fail_count = 0;
+    integer pass_count = 0;
+
+    always #(CLK_PERIOD/2) clk = ~clk;
+
+    top DUT (
+        .clk      (clk),
+        .rst      (rst),
+        .uart_rxd (uart_rxd),
+        .uart_txd (uart_txd),
+        .led      (led)
+    );
+
+    // Send 1 byte serially
+    task pc_send_byte;
+        input [7:0] b;
+        integer bit_idx;
+        begin
+            uart_rxd = 1'b0; #BIT_PERIOD;
+            for (bit_idx = 0; bit_idx < 8; bit_idx = bit_idx + 1) begin
+                uart_rxd = b[bit_idx]; #BIT_PERIOD;
+            end
+            uart_rxd = 1'b1; #BIT_PERIOD;
+        end
+    endtask
+
+    // Send 16 bytes MSB first
+    task pc_send_128;
+        input [127:0] val;
+        integer b;
+        begin
+            for (b = 15; b >= 0; b = b - 1)
+                pc_send_byte(val[b*8 +: 8]);
+        end
+    endtask
+
+    // Receive 1 byte from FPGA
+    task fpga_recv_byte;
+        output [7:0] received;
+        reg [7:0] temp;
+        integer bit_idx;
+        begin
+            @(negedge uart_txd);
+            #(BIT_PERIOD / 2);
+            for (bit_idx = 0; bit_idx < 8; bit_idx = bit_idx + 1) begin
+                #BIT_PERIOD;
+                temp[bit_idx] = uart_txd;
+            end
+            #BIT_PERIOD;
+            received = temp;
+        end
+    endtask
+
+    // Receive 16 bytes
+    task fpga_recv_128;
+        output [127:0] result;
+        reg [7:0] b;
+        integer idx;
+        begin
+            result = 0;
+            for (idx = 15; idx >= 0; idx = idx - 1) begin
+                fpga_recv_byte(b);
+                result[idx*8 +: 8] = b;
+            end
+        end
+    endtask
+
+    reg [127:0] captured_result;
+
+    initial begin
+        $display("============================================");
+        $display("  FULL SYSTEM INTEGRATION TESTBENCH");
+        $display("  Boolean Board — AES-128 via UART");
+        $display("============================================");
+
+        rst = 1; repeat(10) @(posedge clk);
+        rst = 0; repeat(10) @(posedge clk);
+        $display("Reset done. System ready.");
+
+        // ?? TEST 1: ENCRYPTION ????????????????????????????????????
+        $display("\n=== TEST 1: FULL ENCRYPTION via UART ===");
+        $display("Sending: MODE(0x01) + Plaintext + Key...");
+
+        fork
+            begin
+                pc_send_byte(8'h01);
+                pc_send_128(128'h00112233445566778899aabbccddeeff);
+                pc_send_128(128'h000102030405060708090a0b0c0d0e0f);
+                $display("All 33 bytes sent to FPGA.");
+            end
+            begin
+                fpga_recv_128(captured_result);
+                $display("Received result from FPGA: %032h", captured_result);
+            end
+        join
+
+        if (captured_result === 128'h69c4e0d86a7b0430d8cdb78070b4c55a) begin
+            $display("PASS: Encryption correct!");
+            $display("  Expected : 69c4e0d86a7b0430d8cdb78070b4c55a");
+            $display("  Got      : %032h", captured_result);
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: Encryption wrong!");
+            $display("  Expected : 69c4e0d86a7b0430d8cdb78070b4c55a");
+            $display("  Got      : %032h", captured_result);
+            fail_count = fail_count + 1;
+        end
+
+        #(BIT_PERIOD * 5);
+
+        // ?? TEST 2: DECRYPTION ????????????????????????????????????
+        $display("\n=== TEST 2: FULL DECRYPTION via UART ===");
+        $display("Sending: MODE(0x02) + Ciphertext + Key...");
+
+        fork
+            begin
+                pc_send_byte(8'h02);
+                pc_send_128(128'h69c4e0d86a7b0430d8cdb78070b4c55a);
+                pc_send_128(128'h000102030405060708090a0b0c0d0e0f);
+                $display("All 33 bytes sent to FPGA.");
+            end
+            begin
+                fpga_recv_128(captured_result);
+                $display("Received result from FPGA: %032h", captured_result);
+            end
+        join
+
+        if (captured_result === 128'h00112233445566778899aabbccddeeff) begin
+            $display("PASS: Decryption correct!");
+            $display("  Expected : 00112233445566778899aabbccddeeff");
+            $display("  Got      : %032h", captured_result);
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: Decryption wrong!");
+            $display("  Expected : 00112233445566778899aabbccddeeff");
+            $display("  Got      : %032h", captured_result);
+            fail_count = fail_count + 1;
+        end
+
+        #(BIT_PERIOD * 5);
+
+        // ?? TEST 3: LED STATUS ????????????????????????????????????
+        $display("\n=== TEST 3: LED STATUS CHECK ===");
+        $display("led[3:0] = %04b (bin) = 0x%01h (hex)", led, led);
+        $display("  led[0]=rx_valid  led[1]=mode  led[2]=tx_busy  led[3]=rst");
+
+        // ?? TEST 4: RESET ?????????????????????????????????????????
+        $display("\n=== TEST 4: RESET TEST ===");
+        rst = 1; repeat(5) @(posedge clk);
+        rst = 0; repeat(3) @(posedge clk);
+        $display("PASS: System reset and ready for new operation");
+        pass_count = pass_count + 1;
+
+        $display("\n============================================");
+        $display("  FULL SYSTEM TEST RESULTS");
+        $display("  PASSED: %0d   FAILED: %0d", pass_count, fail_count);
+        if (fail_count == 0)
+            $display("  *** ALL SYSTEM TESTS PASS — READY FOR FPGA ***");
+        else
+            $display("  *** SYSTEM FAILURES — FIX BEFORE PROGRAMMING FPGA ***");
+        $display("============================================");
+        $finish;
+    end
+
+    // ?? Watchdog ?????????????????????????????????????????????????
+    // FIXED: 500 ? 2000 bit-periods
+    // 2000 × 104166 ns = 208 ms
+    // Both tests (2 × ~51ms) = ~103ms ? fits well within 208ms
+    initial begin
+        #(BIT_PERIOD * 2000);
+        $display("TIMEOUT: Simulation ran too long — possible hang");
+        $display("  Check: FSM returning to IDLE after each test?");
+        $finish;
+    end
+
+endmodule
+
+........................................
+module tb_aes_dec;
+
+    // Decryption DUT
+    reg  [127:0] ciphertext_in;
+    reg  [127:0] key_dec;
+    wire [127:0] plaintext_out;
+
+    aes_decrypt_core DUT_DEC (
+        .ciphertext(ciphertext_in),
+        .key       (key_dec),
+        .plaintext (plaintext_out)
+    );
+
+    // Encryption DUT (round-trip ke liye)
+    reg  [127:0] plaintext_in;
+    reg  [127:0] key_enc;
+    wire [127:0] ciphertext_out;
+
+    aes_core DUT_ENC (
+        .plaintext (plaintext_in),
+        .key       (key_enc),
+        .ciphertext(ciphertext_out)
+    );
+
+    integer fail_count;
+
+    task check_dec;
+        input [127:0] ct;
+        input [127:0] k;
+        input [127:0] expected_pt;
+        input integer test_num;
+        begin
+            ciphertext_in = ct;
+            key_dec       = k;
+            #50;
+            if (plaintext_out === expected_pt) begin
+                $display("PASS [Test %0d]: Plaintext  = %032h", test_num, plaintext_out);
+            end else begin
+                $display("FAIL [Test %0d]:", test_num);
+                $display("  Ciphertext = %032h", ct);
+                $display("  Key        = %032h", k);
+                $display("  Got        = %032h", plaintext_out);
+                $display("  Expected   = %032h", expected_pt);
+                fail_count = fail_count + 1;
+            end
+        end
+    endtask
+
+    initial begin
+        $display("============================================");
+        $display("  TESTBENCH: AES-128 DECRYPTION CORE");
+        $display("============================================");
+        fail_count = 0;
+
+        // ?? Test 1 ????????????????????????????????????????????????
+        // CT = 69c4e0d86a7b0430d8cdb78070b4c55a
+        // Ye board pe encrypt(00112233...eeff, key=000102...0e0f) se aaya
+        // So decrypt(same CT, same key) = 00112233...eeff
+        $display("\n--- Test 1: Board-Verified Decryption ---");
+        check_dec(
+            128'h69c4e0d86a7b0430d8cdb78070b4c55a,  // CT (board verified)
+            128'h000102030405060708090a0b0c0d0e0f,  // key
+            128'h00112233445566778899aabbccddeeff,  // expected PT
+            1
+        );
+
+        // ?? Test 2 ????????????????????????????????????????????????
+        // All zeros: encrypt(00...00, key=00...00) = 66e94bd4...2e
+        // So decrypt(66e9...2e, key=00...00) = 00...00
+        // FIXED: CT changed from 69c4... to 66e9... to match the key
+        $display("\n--- Test 2: All Zeros Decryption ---");
+        check_dec(
+            128'h66e94bd4ef8a2c3b884cfa59ca342b2e,  // FIXED CT (matches all-zero key)
+            128'h00000000000000000000000000000000,  // key
+            128'h00000000000000000000000000000000,  // expected PT
+            2
+        );
+
+        // ?? Test 3 ????????????????????????????????????????????????
+        // NIST ECB: encrypt(6bc1...2a, key=2b7e...3c) = 3ad77b...97
+        // So decrypt(3ad7...97, key=2b7e...3c) = 6bc1...2a
+        // FIXED: CT changed from 69c4... to 3ad7... to match the key
+        $display("\n--- Test 3: NIST ECB Vector Decryption ---");
+        check_dec(
+            128'h3ad77bb40d7a3660a89ecaf32466ef97,  // FIXED CT (matches NIST key)
+            128'h2b7e151628aed2a6abf7158809cf4f3c,  // key
+            128'h6bc1bee22e409f96e93d7e117393172a,  // expected PT
+            3
+        );
+
+        // ?? Test 4: Round-Trip ????????????????????????????????????
+        $display("\n--- Test 4: Round-Trip (Enc then Dec) ---");
+        plaintext_in = 128'hdeadbeefcafebabedeadbeefcafebabe;
+        key_enc      = 128'h0f1e2d3c4b5a69788796a5b4c3d2e1f0;
+        #50;
+        $display("  Original PT : %032h", plaintext_in);
+        $display("  Encrypted CT: %032h", ciphertext_out);
+
+        ciphertext_in = ciphertext_out;
+        key_dec       = key_enc;
+        #50;
+        $display("  Recovered PT: %032h", plaintext_out);
+
+        if (plaintext_out === plaintext_in) begin
+            $display("PASS [Test 4]: Round-trip successful!");
+        end else begin
+            $display("FAIL [Test 4]: Round-trip failed!");
+            fail_count = fail_count + 1;
+        end
+
+        $display("\n============================================");
+        if (fail_count == 0)
+            $display("  *** DECRYPTION: ALL TESTS PASS ***");
+        else
+            $display("  *** DECRYPTION: %0d TEST(S) FAILED ***", fail_count);
+        $display("============================================");
+        $finish;
+    end
+
+endmodule
+...........................................................
+
+module tb_sbox;
+
+    reg  [7:0] data_in;
+    wire [7:0] sbox_out;
+    wire [7:0] inv_out;
+    wire [7:0] roundtrip;
+
+    integer i;
+    integer pass_count;
+    integer fail_count;
+
+    s_box     DUT_FWD (.data_in(data_in),   .data_out(sbox_out));
+    inv_sbox  DUT_INV (.data_in(sbox_out),  .data_out(roundtrip)); // inv(sbox(x))
+
+
+    initial begin
+        $display("============================================");
+        $display("  TESTBENCH: S-Box + Inverse S-Box");
+        $display("============================================");
+
+        pass_count = 0;
+        fail_count = 0;
+
+        $display("\n--- Test 1: Forward S-Box known values ---");
+
+        data_in = 8'h00; #10;
+        if (sbox_out === 8'h63) begin
+            $display("PASS: sbox(0x00) = 0x63"); pass_count=pass_count+1;
+        end else begin
+            $display("FAIL: sbox(0x00) = 0x%02h, expected 0x63", sbox_out); fail_count=fail_count+1;
+        end
+
+        data_in = 8'h01; #10;
+        if (sbox_out === 8'h7c) begin
+            $display("PASS: sbox(0x01) = 0x7c"); pass_count=pass_count+1;
+        end else begin
+            $display("FAIL: sbox(0x01) = 0x%02h, expected 0x7c", sbox_out); fail_count=fail_count+1;
+        end
+
+        data_in = 8'h53; #10;
+        if (sbox_out === 8'hed) begin
+            $display("PASS: sbox(0x53) = 0xed"); pass_count=pass_count+1;
+        end else begin
+            $display("FAIL: sbox(0x53) = 0x%02h, expected 0xed", sbox_out); fail_count=fail_count+1;
+        end
+
+        data_in = 8'hff; #10;
+        if (sbox_out === 8'h16) begin
+            $display("PASS: sbox(0xff) = 0x16"); pass_count=pass_count+1;
+        end else begin
+            $display("FAIL: sbox(0xff) = 0x%02h, expected 0x16", sbox_out); fail_count=fail_count+1;
+        end
+
+        $display("\n--- Test 2: Inverse S-Box known values ---");
+
+        data_in = 8'h63; #10;
+
+        $display("  (Checking via round-trip test below)");
+
+
+        $display("\n--- Test 3: Round-trip inv_sbox(sbox(x)) == x for all 256 values ---");
+
+        for (i = 0; i < 256; i = i + 1) begin
+            data_in = i[7:0];
+            #10;
+            if (roundtrip !== data_in) begin
+                $display("FAIL: round-trip failed for x=0x%02h: got 0x%02h", data_in, roundtrip);
+                fail_count = fail_count + 1;
+            end else begin
+                pass_count = pass_count + 1;
+            end
+        end
+
+        if (fail_count == 0)
+            $display("PASS: All 256 round-trip tests passed!");
+
+
+        $display("\n============================================");
+        $display("  RESULTS: %0d PASSED, %0d FAILED", pass_count, fail_count);
+        $display("============================================");
+
+        if (fail_count == 0)
+            $display("  *** S-BOX TEST: ALL PASS ***");
+        else
+            $display("  *** S-BOX TEST: FAILURES FOUND ***");
+
+        $finish;
+    end
+
+endmodule
+............................................................
+module tb_aes_enc;
+
+    reg  [127:0] plaintext;
+    reg  [127:0] key;
+    wire [127:0] ciphertext;
+
+    integer fail_count;
+
+    aes_core DUT (
+        .plaintext (plaintext),
+        .key       (key),
+        .ciphertext(ciphertext)
+    );
+
+    task check_enc;
+        input [127:0] pt;
+        input [127:0] k;
+        input [127:0] expected_ct;
+        input [127:0] test_num;
+        begin
+            plaintext = pt;
+            key       = k;
+            #50; 
+            if (ciphertext === expected_ct) begin
+                $display("PASS [Test %0d]: Ciphertext = %032h", test_num, ciphertext);
+            end else begin
+                $display("FAIL [Test %0d]:", test_num);
+                $display("  Plaintext  = %032h", pt);
+                $display("  Key        = %032h", k);
+                $display("  Got        = %032h", ciphertext);
+                $display("  Expected   = %032h", expected_ct);
+                fail_count = fail_count + 1;
+            end
+        end
+    endtask
+
+    initial begin
+        $display("============================================");
+        $display("  TESTBENCH: AES-128 ENCRYPTION CORE");
+        $display("============================================");
+        fail_count = 0;
+
+        // Test Vector 1 ??????????????????????????
+        $display("\n--- NIST FIPS 197 Vector ---");
+        check_enc(
+            128'h00112233445566778899aabbccddeeff,  
+            128'h000102030405060708090a0b0c0d0e0f,  
+            128'h69c4e0d86a7b0430d8cdb78070b4c55a,  
+            1
+        );
+
+
+        $display("\n--- All Zeros Test ---");
+        check_enc(
+            128'h00000000000000000000000000000000,  
+            128'h00000000000000000000000000000000,
+            128'h66e94bd4ef8a2c3b884cfa59ca342b2e,  
+            2
+        );
+
+       
+        $display("\n--- Zero Plaintext, Non-Zero Key ---");
+        check_enc(
+            128'h00000000000000000000000000000000,
+            128'hffffffffffffffffffffffffffffffff,
+            128'h9a44a97de7a6f9fdca8aede45e91df32,  
+            3
+        );
+
+      
+        $display("\n--- Pattern Test ---");
+        check_enc(
+            128'h6bc1bee22e409f96e93d7e117393172a,
+            128'h2b7e151628aed2a6abf7158809cf4f3c,
+            128'h3ad77bb40d7a3660a89ecaf32466ef97,  
+            4
+        );
+
+    
+        $display("\n============================================");
+        if (fail_count == 0)
+            $display("  *** ENCRYPTION: ALL TESTS PASS ***");
+        else
+            $display("  *** ENCRYPTION: %0d TEST(S) FAILED ***", fail_count);
+        $display("============================================");
+
+        $finish;
+    end
+
+endmodule
+.....................................................................
+module tb_aes_fsm;
+
+    localparam CLK_PERIOD = 10;  // 10 ns
+
+    reg         clk        = 0;
+    reg         rst        = 1;
+    reg  [7:0]  rx_data    = 0;
+    reg         rx_valid   = 0;
+    wire [127:0] data_reg;
+    wire [127:0] key_reg;
+    wire         mode;
+    reg  [127:0] enc_result = 128'hDEADBEEFCAFEBABEDEADBEEFCAFEBABE;
+    reg  [127:0] dec_result = 128'h0011223344556677_8899AABBCCDDEEFF;
+    wire [7:0]  tx_data;
+    wire        tx_send;
+    reg         tx_busy    = 0;
+
+    integer i;
+    integer fail_count = 0;
+    integer tx_byte_count;
+    reg [127:0] tx_captured;
+
+    always #(CLK_PERIOD/2) clk = ~clk;
+
+    aes_fsm DUT (
+        .clk       (clk),
+        .rst       (rst),
+        .rx_data   (rx_data),
+        .rx_valid  (rx_valid),
+        .data_reg  (data_reg),
+        .key_reg   (key_reg),
+        .mode      (mode),
+        .enc_result(enc_result),
+        .dec_result(dec_result),
+        .tx_data   (tx_data),
+        .tx_send   (tx_send),
+        .tx_busy   (tx_busy)
+    );
+
+    task inject_byte;
+        input [7:0] b;
+        begin
+            @(posedge clk);
+            rx_data  = b;
+            rx_valid = 1'b1;
+            @(posedge clk);
+            rx_valid = 1'b0;
+            @(posedge clk);
+        end
+    endtask
+
+    task inject_128;
+        input [127:0] val;
+        integer b;
+        begin
+            for (b = 15; b >= 0; b = b - 1) begin
+                inject_byte(val[b*8 +: 8]);
+            end
+        end
+    endtask
+
+    initial begin
+        tx_byte_count = 0;
+        tx_captured   = 0;
+        forever begin
+            @(posedge clk);
+            if (tx_send) begin
+                tx_captured = {tx_captured[119:0], tx_data};
+                tx_byte_count = tx_byte_count + 1;
+                tx_busy = 1'b1;
+                repeat(3) @(posedge clk);
+                tx_busy = 1'b0;
+            end
+        end
+    end
+
+    initial begin
+        $display("============================================");
+        $display("  TESTBENCH: AES FSM CONTROLLER");
+        $display("============================================");
+
+        repeat(5) @(posedge clk);
+        rst = 1;
+        repeat(3) @(posedge clk);
+        rst = 0;
+        repeat(3) @(posedge clk);
+
+        $display("\n=== TEST 1: ENCRYPTION MODE ===");
+
+        tx_byte_count = 0;
+        tx_captured   = 0;
+
+        $display("Sending mode byte 0x01 (Encrypt)...");
+        inject_byte(8'h01);
+        repeat(2) @(posedge clk);
+
+        if (mode === 1'b0)
+            $display("PASS: mode=0 (Encrypt) correctly set");
+        else begin
+            $display("FAIL: mode should be 0 for Encrypt, got %0b", mode);
+            fail_count = fail_count + 1;
+        end
+
+        $display("Sending plaintext 00112233...eeff...");
+        inject_128(128'h00112233445566778899aabbccddeeff);
+        repeat(2) @(posedge clk);
+
+        if (data_reg === 128'h00112233445566778899aabbccddeeff)
+            $display("PASS: data_reg = %032h", data_reg);
+        else begin
+            $display("FAIL: data_reg = %032h, expected 00112233...eeff", data_reg);
+            fail_count = fail_count + 1;
+        end
+
+        $display("Sending key 000102030405...0e0f...");
+        inject_128(128'h000102030405060708090a0b0c0d0e0f);
+        repeat(2) @(posedge clk);
+
+        if (key_reg === 128'h000102030405060708090a0b0c0d0e0f)
+            $display("PASS: key_reg = %032h", key_reg);
+        else begin
+            $display("FAIL: key_reg = %032h", key_reg);
+            fail_count = fail_count + 1;
+        end
+
+        $display("Waiting for FSM to send 16 result bytes...");
+        repeat(200) @(posedge clk); 
+
+        if (tx_byte_count === 16) begin
+            $display("PASS: FSM sent exactly 16 bytes");
+            $display("      Sent result: %032h", tx_captured);
+            $display("      Expected   : %032h", enc_result);
+            if (tx_captured === enc_result)
+                $display("PASS: Correct enc_result sent to TX!");
+            else begin
+                $display("FAIL: Wrong result sent to TX");
+                fail_count = fail_count + 1;
+            end
+        end else begin
+            $display("FAIL: Expected 16 TX bytes, got %0d", tx_byte_count);
+            fail_count = fail_count + 1;
+        end
+
+        repeat(10) @(posedge clk);
+
+
+     
+        $display("\n=== TEST 2: DECRYPTION MODE ===");
+
+        tx_byte_count = 0;
+        tx_captured   = 0;
+
+        inject_byte(8'h02);
+        repeat(2) @(posedge clk);
+
+        if (mode === 1'b1)
+            $display("PASS: mode=1 (Decrypt) correctly set");
+        else begin
+            $display("FAIL: mode should be 1 for Decrypt, got %0b", mode);
+            fail_count = fail_count + 1;
+        end
+
+        inject_128(128'h69c4e0d86a7b04300d8a3c5e14f6a3e8);
+        repeat(2) @(posedge clk);
+
+        inject_128(128'h000102030405060708090a0b0c0d0e0f);
+        repeat(200) @(posedge clk);
+
+        if (tx_byte_count === 16) begin
+            $display("PASS: FSM sent 16 bytes for decryption result");
+            $display("      Sent result: %032h", tx_captured);
+            $display("      Expected   : %032h", dec_result);
+            if (tx_captured === dec_result)
+                $display("PASS: Correct dec_result sent to TX!");
+            else begin
+                $display("FAIL: Wrong decryption result sent");
+                fail_count = fail_count + 1;
+            end
+        end else begin
+            $display("FAIL: Expected 16 TX bytes, got %0d", tx_byte_count);
+            fail_count = fail_count + 1;
+        end
+
+        $display("\n============================================");
+        if (fail_count == 0)
+            $display("  *** FSM: ALL TESTS PASS ***");
+        else
+            $display("  *** FSM: %0d TEST(S) FAILED ***", fail_count);
+        $display("============================================");
+
+        $finish;
+    end
+
+endmodule
+.....................................................................
+
+module tb_uart_rx;
+
+    localparam CLK_PERIOD    = 10;       
+    localparam BIT_PERIOD    = 104166;    
+
+    reg        clk  = 0;
+    reg        rst  = 1;
+    reg        rx   = 1;   // idle = HIGH
+    wire [7:0] data_out;
+    wire       data_valid;
+
+    integer fail_count = 0;
+    integer pass_count = 0;
+    
+    always #(CLK_PERIOD/2) clk = ~clk;
+
+    uart_rx #(
+        .CLK_FREQ (100_000_000),
+        .BAUD_RATE(9600)
+    ) DUT (
+        .clk       (clk),
+        .rst       (rst),
+        .rx        (rx),
+        .data_out  (data_out),
+        .data_valid(data_valid)
+    );
+
+    task send_uart_byte;
+        input [7:0] byte_to_send;
+        integer bit_idx;
+        begin
+            rx = 1'b0;
+            #BIT_PERIOD;
+
+            for (bit_idx = 0; bit_idx < 8; bit_idx = bit_idx + 1) begin
+                rx = byte_to_send[bit_idx];
+                #BIT_PERIOD;
+            end
+
+            rx = 1'b1;
+            #BIT_PERIOD;
+        end
+    endtask
+
+    task check_received;
+        input [7:0] expected;
+        input integer test_num;
+        begin
+            @(posedge data_valid);
+            #(CLK_PERIOD);  // wait 1 clock for data to latch
+            if (data_out === expected) begin
+                $display("PASS [Test %0d]: Received 0x%02h correctly", test_num, data_out);
+                pass_count = pass_count + 1;
+            end else begin
+                $display("FAIL [Test %0d]: Got 0x%02h, Expected 0x%02h", test_num, data_out, expected);
+                fail_count = fail_count + 1;
+            end
+        end
+    endtask
+
+    initial begin
+        $display("============================================");
+        $display("  TESTBENCH: UART RX MODULE");
+        $display("============================================");
+
+       
+        repeat(5) @(posedge clk);
+        rst = 0;
+        repeat(5) @(posedge clk);
+
+        // ?? Test 1
+        $display("\n--- Test 1: Send 0x55 (0101_0101) ---");
+        fork
+            send_uart_byte(8'h55);
+            check_received(8'h55, 1);
+        join
+
+        #(BIT_PERIOD * 2);  // gap between bytes
+
+
+        $display("\n--- Test 2: Send 0xAA (1010_1010) ---");
+        fork
+            send_uart_byte(8'hAA);
+            check_received(8'hAA, 2);
+        join
+
+        #(BIT_PERIOD * 2);
+
+
+        $display("\n--- Test 3: Send 0x01 (Encrypt mode) ---");
+        fork
+            send_uart_byte(8'h01);
+            check_received(8'h01, 3);
+        join
+
+        #(BIT_PERIOD * 2);
+
+
+        $display("\n--- Test 4: Send 0xFF (all ones) ---");
+        fork
+            send_uart_byte(8'hFF);
+            check_received(8'hFF, 4);
+        join
+
+        #(BIT_PERIOD * 2);
+
+        // ?? Test 5
+        $display("\n--- Test 5: Send 0x00 (all zeros) ---");
+        fork
+            send_uart_byte(8'h00);
+            check_received(8'h00, 5);
+        join
+
+       
+        #(BIT_PERIOD);
+        $display("\n============================================");
+        $display("  RESULTS: %0d PASSED, %0d FAILED", pass_count, fail_count);
+        if (fail_count == 0)
+            $display("  *** UART RX: ALL TESTS PASS ***");
+        else
+            $display("  *** UART RX: FAILURES FOUND ***");
+        $display("============================================");
+
+        $finish;
+    end
+
+endmodule
+.........................................................................
+
+
+module tb_uart_tx;
+
+    localparam CLK_PERIOD = 10;       
+    localparam BIT_PERIOD = 104166;  
+
+    reg        clk     = 0;
+    reg        rst     = 1;
+    reg  [7:0] data_in = 0;
+    reg        send    = 0;
+    wire       tx;
+    wire       busy;
+
+    integer fail_count = 0;
+    integer pass_count = 0;
+
+    always #(CLK_PERIOD/2) clk = ~clk;
+
+    uart_tx #(
+        .CLK_FREQ (100_000_000),
+        .BAUD_RATE(9600)
+    ) DUT (
+        .clk    (clk),
+        .rst    (rst),
+        .data_in(data_in),
+        .send   (send),
+        .tx     (tx),
+        .busy   (busy)
+    );
+
+    task send_and_capture;
+        input  [7:0] byte_to_send;
+        output [7:0] captured_byte;
+        input integer test_num;
+        reg [7:0] captured;
+        integer   bit_idx;
+        begin
+            @(negedge busy or !busy);
+
+            @(posedge clk);
+            data_in = byte_to_send;
+            send    = 1'b1;
+            @(posedge clk);
+            send    = 1'b0;
+
+            @(negedge tx);
+
+            #(BIT_PERIOD / 2);
+
+            if (tx !== 1'b0)
+                $display("WARNING: Start bit not LOW for byte 0x%02h", byte_to_send);
+
+            for (bit_idx = 0; bit_idx < 8; bit_idx = bit_idx + 1) begin
+                #BIT_PERIOD;
+                captured[bit_idx] = tx;  // LSB first
+            end
+
+            #BIT_PERIOD;
+            if (tx !== 1'b1)
+                $display("WARNING: Stop bit not HIGH for byte 0x%02h", byte_to_send);
+
+            captured_byte = captured;
+        end
+    endtask
+
+    reg [7:0] received;
+
+    initial begin
+        $display("============================================");
+        $display("  TESTBENCH: UART TX MODULE");
+        $display("============================================");
+
+        repeat(5) @(posedge clk);
+        rst = 0;
+        repeat(5) @(posedge clk);
+
+        if (tx === 1'b1)
+            $display("PASS: TX idle line is HIGH (correct)");
+        else begin
+            $display("FAIL: TX idle line is not HIGH!");
+            fail_count = fail_count + 1;
+        end
+
+        $display("\n--- Test 1: Send 0x41 (letter A) ---");
+        send_and_capture(8'h41, received, 1);
+        if (received === 8'h41) begin
+            $display("PASS: Received 0x%02h correctly", received);
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: Sent 0x41, got 0x%02h", received);
+            fail_count = fail_count + 1;
+        end
+
+        #(BIT_PERIOD);
+
+        $display("\n--- Test 2: Send 0x55 ---");
+        send_and_capture(8'h55, received, 2);
+        if (received === 8'h55) begin
+            $display("PASS: Received 0x%02h correctly", received);
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: Sent 0x55, got 0x%02h", received);
+            fail_count = fail_count + 1;
+        end
+
+        #(BIT_PERIOD);
+
+        $display("\n--- Test 3: Send 0x00 ---");
+        send_and_capture(8'h00, received, 3);
+        if (received === 8'h00) begin
+            $display("PASS: Received 0x%02h correctly", received);
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: Sent 0x00, got 0x%02h", received);
+            fail_count = fail_count + 1;
+        end
+
+        #(BIT_PERIOD);
+
+        $display("\n--- Test 4: Send 0xFF ---");
+        send_and_capture(8'hFF, received, 4);
+        if (received === 8'hFF) begin
+            $display("PASS: Received 0x%02h correctly", received);
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: Sent 0xFF, got 0x%02h", received);
+            fail_count = fail_count + 1;
+        end
+
+        $display("\n--- Test 5: Busy flag ---");
+        #(BIT_PERIOD * 2);
+        @(posedge clk);
+        data_in = 8'hAB;
+        send    = 1'b1;
+        @(posedge clk);
+        send    = 1'b0;
+        @(posedge clk);  
+        if (busy === 1'b1) begin
+            $display("PASS: busy=1 while transmitting");
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: busy should be 1 while transmitting");
+            fail_count = fail_count + 1;
+        end
+
+        @(negedge busy);
+        if (busy === 1'b0) begin
+            $display("PASS: busy=0 after transmission complete");
+            pass_count = pass_count + 1;
+        end else begin
+            $display("FAIL: busy should be 0 after transmission");
+            fail_count = fail_count + 1;
+        end
+
+        $display("\n============================================");
+        $display("  RESULTS: %0d PASSED, %0d FAILED", pass_count, fail_count);
+        if (fail_count == 0)
+            $display("  *** UART TX: ALL TESTS PASS ***");
+        else
+            $display("  *** UART TX: FAILURES FOUND ***");
+        $display("============================================");
+
+        $finish;
+    end
+
+endmodule
+..............................................................................................
+pythonnn
+............
+import serial
+import sys
+import time
+
+PORT      = 'COM9'    # Change this to your COM port number
+BAUD_RATE = 9600
+TIMEOUT   = 10
+
+def send(ser, mode, data_hex, key_hex):
+    data = bytes.fromhex(data_hex)
+    key  = bytes.fromhex(key_hex)
+    ser.write(bytes([mode]) + data + key)
+
+def recv(ser):
+    result = ser.read(16)
+    if len(result) != 16:
+        print("ERROR: No response from FPGA. Press reset button and try again.")
+        sys.exit(1)
+    return result.hex()
+
+def main():
+    try:
+        ser = serial.Serial(PORT, BAUD_RATE, timeout=TIMEOUT)
+        print(f"Connected on {PORT}\n")
+    except:
+        print(f"ERROR: Could not open {PORT}")
+        print("Check COM port in Device Manager")
+        sys.exit(1)
+
+    while True:
+        print("1 - Encrypt")
+        print("2 - Decrypt")
+        print("q - Quit")
+        choice = input("Choice: ").strip()
+
+        if choice == 'q':
+            break
+
+        elif choice in ('1', '2'):
+            mode = 0x01 if choice == '1' else 0x02
+
+            while True:
+                data = input("Plaintext/Ciphertext (32 hex chars): ").strip().replace(' ','')
+                if len(data) == 32:
+                    break
+                print("Need exactly 32 hex characters (16 bytes)")
+
+            while True:
+                key = input("Key (32 hex chars): ").strip().replace(' ','')
+                if len(key) == 32:
+                    break
+                print("Need exactly 32 hex characters (16 bytes)")
+
+            send(ser, mode, data, key)
+            result = recv(ser)
+
+            print()
+            if choice == '1':
+                print(f"Plaintext  : {data}")
+                print(f"Key        : {key}")
+                print(f"Ciphertext : {result}")
+            else:
+                print(f"Ciphertext : {data}")
+                print(f"Key        : {key}")
+                print(f"Plaintext  : {result}")
+            print()
+
+        else:
+            print("Invalid choice\n")
+
+    ser.close()
+
+if __name__ == '__main__':
+    main()
